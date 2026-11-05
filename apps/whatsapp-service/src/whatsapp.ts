@@ -62,7 +62,16 @@ export async function connectToWhatsApp(vendedorId: string): Promise<void> {
       if (shouldReconnect) {
         connectToWhatsApp(vendedorId).catch((err) => logger.error(err, "Falha ao reconectar"));
       } else {
+        // Sessão encerrada pelo celular (ou expirada): as credenciais salvas não valem mais.
+        // Apaga e abre um socket novo pra gerar um QR, senão a tela fica esperando para sempre.
         connectionState.latestQr = null;
+        socket.ev.removeAllListeners("connection.update");
+        socket.ev.removeAllListeners("creds.update");
+        connections.delete(vendedorId);
+        pool
+          .query("DELETE FROM whatsapp_session WHERE vendedor_id = $1", [vendedorId])
+          .then(() => connectToWhatsApp(vendedorId))
+          .catch((err) => logger.error({ vendedorId, err }, "Falha ao reiniciar sessão após logout"));
       }
     }
   });
@@ -104,16 +113,15 @@ export async function getQrDataUrl(vendedorId: string): Promise<string | null> {
 export async function disconnectWhatsApp(vendedorId: string): Promise<void> {
   const state = connections.get(vendedorId);
   if (state?.socket) {
+    // Remove antes do logout: sem isso, o "close" do logout cai no handler de loggedOut
+    // (que já recria a sessão) ou, se atrasado, sobrescreve o estado da conexão nova.
+    state.socket.ev.removeAllListeners("connection.update");
+    state.socket.ev.removeAllListeners("creds.update");
     try {
       await state.socket.logout();
     } catch (err) {
       logger.warn(err, "Falha ao fazer logout no WhatsApp (prosseguindo com limpeza local)");
     }
-    // Sem isso, os listeners do socket antigo continuam ativos e um evento atrasado
-    // (ex.: o "close" do logout chegando depois de já termos aberto o socket novo)
-    // pode sobrescrever o estado da nova conexão com dados obsoletos.
-    state.socket.ev.removeAllListeners("connection.update");
-    state.socket.ev.removeAllListeners("creds.update");
   }
   connections.delete(vendedorId);
   await pool.query("DELETE FROM whatsapp_session WHERE vendedor_id = $1", [vendedorId]);
