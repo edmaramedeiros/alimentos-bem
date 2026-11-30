@@ -5,7 +5,10 @@ import { getStatus, sendCampaignMessage } from "./whatsapp.js";
 const logger = pino({ level: process.env.LOG_LEVEL ?? "warn" });
 
 const POLL_INTERVAL_MS = 15_000;
-let dispatching = false;
+// Vendedoras com uma fila de envio rodando agora. Cada vendedora envia pelo próprio
+// número, então as filas de vendedoras diferentes rodam em paralelo; já as campanhas
+// de uma mesma vendedora saem uma de cada vez, respeitando o intervalo entre mensagens.
+const activeSellers = new Set<string>();
 
 type BroadcastRow = {
   id: string;
@@ -97,26 +100,60 @@ async function getCustomersAlreadySentToday(vendedorId: string): Promise<Set<str
   return new Set(rows.map((r) => r.customer_id));
 }
 
-async function dispatchNextBroadcast(): Promise<void> {
-  if (dispatching) return;
+// A cada ciclo, inicia a fila de cada vendedora que tem campanha na fila, está
+// conectada e ainda não está enviando. Vendedora desconectada é só pulada - não
+// trava mais as campanhas das outras.
+async function dispatchQueuedBroadcasts(): Promise<void> {
   if (!isWithinSendingWindow()) return;
 
-  const { rows: queued } = await pool.query<BroadcastRow>(
-    `SELECT id, created_by, message, attachment_data, attachment_file_name, attachment_mime_type, delay_seconds
-     FROM whatsapp_broadcast WHERE status = 'QUEUED' ORDER BY created_at ASC LIMIT 1`
+  const { rows } = await pool.query<{ created_by: string }>(
+    "SELECT DISTINCT created_by FROM whatsapp_broadcast WHERE status = 'QUEUED'"
   );
-  if (queued.length === 0) return;
 
-  const broadcast = queued[0];
+  for (const { created_by: vendedorId } of rows) {
+    if (activeSellers.has(vendedorId)) continue;
+    // Ainda nao conectada: espera o proximo ciclo em vez de falhar as campanhas.
+    if (!getStatus(vendedorId).connected) continue;
+
+    activeSellers.add(vendedorId);
+    runSellerQueue(vendedorId)
+      .catch((err) => logger.error(err, `Erro na fila de campanhas da vendedora ${vendedorId}`))
+      .finally(() => activeSellers.delete(vendedorId));
+  }
+}
+
+// Percorre todas as campanhas na fila da vendedora, da mais antiga para a mais nova.
+// Uma campanha que não consegue avançar (ex.: só restam contatos novos e o limite
+// diário já foi batido) volta pra fila, mas não impede que as seguintes - que podem
+// ter contatos já tocados hoje - sejam processadas na mesma rodada.
+async function runSellerQueue(vendedorId: string): Promise<void> {
+  const { rows: broadcasts } = await pool.query<{ id: string }>(
+    "SELECT id FROM whatsapp_broadcast WHERE status = 'QUEUED' AND created_by = $1 ORDER BY created_at ASC",
+    [vendedorId]
+  );
+
+  for (const { id } of broadcasts) {
+    if (!getStatus(vendedorId).connected) return;
+    if (!isWithinSendingWindow()) return;
+    await processBroadcast(id);
+  }
+}
+
+async function processBroadcast(broadcastId: string): Promise<void> {
+  // Marca como SENDING só se ainda estiver QUEUED (pode ter sido pausada desde a
+  // listagem) e já traz os dados da campanha, inclusive o anexo.
+  const { rows: claimed } = await pool.query<BroadcastRow>(
+    `UPDATE whatsapp_broadcast SET status = 'SENDING', updated_at = now()
+     WHERE id = $1 AND status = 'QUEUED'
+     RETURNING id, created_by, message, attachment_data, attachment_file_name, attachment_mime_type, delay_seconds`,
+    [broadcastId]
+  );
+  if (claimed.length === 0) return;
+
+  const broadcast = claimed[0];
   const vendedorId = broadcast.created_by;
-  // Ainda nao conectada: espera o proximo ciclo em vez de falhar a campanha inteira.
-  if (!getStatus(vendedorId).connected) return;
-
-  dispatching = true;
 
   try {
-    await pool.query("UPDATE whatsapp_broadcast SET status = 'SENDING', updated_at = now() WHERE id = $1", [broadcast.id]);
-
     const { rows: recipients } = await pool.query<RecipientRow>(
       `SELECT id, phone, customer_name, customer_id FROM whatsapp_broadcast_recipient WHERE broadcast_id = $1 AND status = 'QUEUED' ORDER BY created_at ASC`,
       [broadcast.id]
@@ -141,6 +178,14 @@ async function dispatchNextBroadcast(): Promise<void> {
       if (!getStatus(vendedorId).connected) break;
       if (!isWithinSendingWindow()) break;
 
+      // Contato novo (ainda não tocado hoje por essa vendedora) além do limite diário
+      // configurado: pula sem gastar o "slot" de ninguém - fica QUEUED pro próximo dia.
+      // Contato que já recebeu mensagem hoje nunca é bloqueado por esse limite.
+      const isNewContactToday = !customersSentToday.has(recipient.customer_id);
+      if (isNewContactToday && dailyLimit !== null && customersSentToday.size >= dailyLimit) {
+        continue;
+      }
+
       // Campanha pode ter sido pausada pelo usuário desde que esse lote foi
       // carregado - reconfere a cada destinatário pra parar assim que perceber,
       // em vez de só no fim do lote inteiro.
@@ -149,14 +194,6 @@ async function dispatchNextBroadcast(): Promise<void> {
         [broadcast.id]
       );
       if (broadcastStatusRows[0]?.status !== "SENDING") break;
-
-      // Contato novo (ainda não tocado hoje por essa vendedora) além do limite diário
-      // configurado: pula sem gastar o "slot" de ninguém - fica QUEUED pro próximo dia.
-      // Contato que já recebeu mensagem hoje nunca é bloqueado por esse limite.
-      const isNewContactToday = !customersSentToday.has(recipient.customer_id);
-      if (isNewContactToday && dailyLimit !== null && customersSentToday.size >= dailyLimit) {
-        continue;
-      }
 
       // Reconfere o status bem antes de mandar a mensagem: o destinatário pode ter
       // sido removido da fila (ou marcado pra reenvio de novo) depois que esse lote
@@ -208,13 +245,11 @@ async function dispatchNextBroadcast(): Promise<void> {
       "UPDATE whatsapp_broadcast SET status = 'FAILED', updated_at = now() WHERE id = $1 AND status = 'SENDING'",
       [broadcast.id]
     );
-  } finally {
-    dispatching = false;
   }
 }
 
 export function startBroadcastWorker(): void {
   setInterval(() => {
-    dispatchNextBroadcast().catch((err) => logger.error(err, "Erro no ciclo do worker de campanhas"));
+    dispatchQueuedBroadcasts().catch((err) => logger.error(err, "Erro no ciclo do worker de campanhas"));
   }, POLL_INTERVAL_MS);
 }
