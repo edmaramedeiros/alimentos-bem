@@ -100,9 +100,11 @@ public class WhatsappService {
 
     @Transactional(readOnly = true)
     public List<BroadcastResponse> list(AppUser currentUser) {
-        List<WhatsappBroadcast> broadcasts = currentUser.getRole() == Role.ADMIN
-            ? broadcastRepository.findAllByOrderByCreatedAtDesc()
-            : broadcastRepository.findByCreatedBy_IdOrderByCreatedAtDesc(currentUser.getId());
+        // Consulta agregada única: evita carregar o anexo de cada campanha e todos
+        // os destinatários só para contar enviados/falhos (deixava a tela lenta).
+        List<BroadcastSummary> broadcasts = currentUser.getRole() == Role.ADMIN
+            ? broadcastRepository.findAllSummaries()
+            : broadcastRepository.findSummariesByCreatedBy(currentUser.getId());
         return broadcasts.stream().map(BroadcastResponse::from).toList();
     }
 
