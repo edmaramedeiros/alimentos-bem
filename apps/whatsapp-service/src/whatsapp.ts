@@ -1,4 +1,4 @@
-import makeWASocket, { DisconnectReason, type WASocket } from "@whiskeysockets/baileys";
+import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, type WAVersion, type WASocket } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
 import QRCode from "qrcode";
@@ -26,12 +26,34 @@ function getOrCreateState(vendedorId: string): ConnectionState {
   return state;
 }
 
+// A versão do WhatsApp Web embutida no Baileys envelhece: quando o WhatsApp deixa de aceitá-la,
+// a conexão fecha com 405 antes de emitir o QR e a tela fica carregando para sempre.
+// Busca a versão atual (cacheada por algumas horas) e só cai na embutida se a busca falhar.
+const VERSION_TTL_MS = 6 * 60 * 60 * 1000;
+let cachedVersion: { version: WAVersion; fetchedAt: number } | null = null;
+
+async function getWaVersion(): Promise<WAVersion | undefined> {
+  if (cachedVersion && Date.now() - cachedVersion.fetchedAt < VERSION_TTL_MS) {
+    return cachedVersion.version;
+  }
+  try {
+    const { version } = await fetchLatestBaileysVersion();
+    cachedVersion = { version, fetchedAt: Date.now() };
+    return version;
+  } catch (err) {
+    logger.warn({ err }, "Falha ao buscar versão atual do WhatsApp Web; usando a embutida no Baileys");
+    return cachedVersion?.version;
+  }
+}
+
 export async function connectToWhatsApp(vendedorId: string): Promise<void> {
   const connectionState = getOrCreateState(vendedorId);
   const { state, saveCreds } = await usePostgresAuthState(pool, vendedorId);
+  const version = await getWaVersion();
 
   const socket = makeWASocket({
     auth: state,
+    ...(version ? { version } : {}),
     logger,
     browser: ["Edmara Medeiros", "Chrome", "1.0.0"],
   });
@@ -60,7 +82,14 @@ export async function connectToWhatsApp(vendedorId: string): Promise<void> {
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
       logger.warn({ vendedorId, statusCode }, "WhatsApp desconectado");
       if (shouldReconnect) {
-        connectToWhatsApp(vendedorId).catch((err) => logger.error(err, "Falha ao reconectar"));
+        if (statusCode === 405) {
+          // Versão recusada: força buscar a versão atual na próxima tentativa.
+          cachedVersion = null;
+        }
+        // Pequena espera para não martelar o WhatsApp num loop de reconexão.
+        setTimeout(() => {
+          connectToWhatsApp(vendedorId).catch((err) => logger.error(err, "Falha ao reconectar"));
+        }, 2000);
       } else {
         // Sessão encerrada pelo celular (ou expirada): as credenciais salvas não valem mais.
         // Apaga e abre um socket novo pra gerar um QR, senão a tela fica esperando para sempre.
