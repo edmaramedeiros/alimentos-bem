@@ -29,6 +29,18 @@ public interface SaleRepository extends JpaRepository<Sale, UUID> {
 
     List<Sale> findBySaleDateGreaterThanEqualAndSaleDateLessThanAndStatusNot(Instant from, Instant to, SaleStatus status);
 
+    // Vendas do período que têm cliente, já com o cliente carregado, pra somar por telefone
+    // nas campanhas de sorteio sem uma query lazy por venda.
+    @Query(
+        "SELECT s FROM Sale s JOIN FETCH s.customer c WHERE s.saleDate >= :from AND s.saleDate < :to "
+            + "AND s.status <> :excludedStatus ORDER BY s.saleDate ASC"
+    )
+    List<Sale> findWithCustomerInPeriod(
+        @Param("from") Instant from,
+        @Param("to") Instant to,
+        @Param("excludedStatus") SaleStatus excludedStatus
+    );
+
     // Itens já com venda, produto, cliente e vendedor carregados, pra montar a lista de
     // separação sem uma query lazy por item.
     @Query(

@@ -240,3 +240,36 @@ export type PickingList = {
   orderCount: number;
   products: PickingListProduct[];
 };
+
+export type RaffleSummary = {
+  id: string;
+  name: string;
+  startDate: string;
+  endDate: string;
+  couponValue: number;
+  couponsFrozen: boolean;
+};
+
+export type RaffleParticipant = {
+  phoneLastDigits: string;
+  customerName: string;
+  totalAmount: number;
+  firstCoupon: number;
+  lastCoupon: number;
+  couponCount: number;
+};
+
+export type RaffleDraw = {
+  id: string;
+  couponNumber: number;
+  phoneLastDigits: string;
+  customerName: string;
+  drawnAt: string;
+};
+
+export type RaffleDetail = {
+  raffle: RaffleSummary;
+  totalCoupons: number;
+  participants: RaffleParticipant[];
+  draws: RaffleDraw[];
+};
